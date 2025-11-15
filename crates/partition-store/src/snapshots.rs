@@ -18,12 +18,12 @@ use std::sync::Arc;
 
 use crate::{PartitionDb, PartitionStore, SnapshotError, SnapshotErrorKind};
 
+#[cfg(any(test, feature = "test-util"))]
+pub use self::leases::NoOpLeaseManager;
 pub use self::leases::{
     LEASE_DURATION_MS, LEASE_RENEWAL_INTERVAL_MS, LEASE_SAFETY_MARGIN_MS, LeaseError,
     SnapshotLeaseGuard, SnapshotLeaseManager, SnapshotLeaseValue,
 };
-#[cfg(any(test, feature = "test-util"))]
-pub use self::leases::NoOpLeaseManager;
 pub use self::metadata::*;
 pub use self::repository::{LeaseProvider, PartitionSnapshotStatus, SnapshotRepository};
 pub use self::snapshot_task::*;

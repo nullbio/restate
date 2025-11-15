@@ -646,9 +646,8 @@ impl NoOpLeaseManager {
         partition_id: PartitionId,
     ) -> Result<SnapshotLeaseGuard, LeaseError> {
         // Far-future expiry: now + 1 year (in ms)
-        let expires_at = MillisSinceEpoch::new(
-            WallClock.recent().as_u64() + 365 * 24 * 60 * 60 * 1000,
-        );
+        let expires_at =
+            MillisSinceEpoch::new(WallClock.recent().as_u64() + 365 * 24 * 60 * 60 * 1000);
         Ok(SnapshotLeaseGuard::NoOp(NoOpLeaseGuard {
             partition_id,
             lease_id: Ulid::new(),
