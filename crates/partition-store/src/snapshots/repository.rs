@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use anyhow::{Context, anyhow, bail};
@@ -30,8 +31,9 @@ use tokio_util::io::StreamReader;
 use tracing::{Instrument, Span, debug, error, info, instrument, warn};
 use url::Url;
 
-use restate_clock::WallClock;
+use restate_clock::{Clock, WallClock};
 use restate_core::Metadata;
+use restate_metadata_server::MetadataStoreClient;
 use restate_object_store_util::create_object_store_client;
 use restate_types::SemanticRestateVersion;
 use restate_types::config::SnapshotsOptions;
@@ -41,7 +43,31 @@ use restate_types::nodes_config::ClusterFingerprint;
 use restate_types::retries::RetryPolicy;
 use restate_types::time::MillisSinceEpoch;
 
+use super::leases::{SnapshotLeaseGuard, SnapshotLeaseManager};
+#[cfg(any(test, feature = "test-util"))]
+use super::leases::NoOpLeaseManager;
 use super::{LocalPartitionSnapshot, PartitionSnapshotMetadata, SnapshotFormatVersion};
+
+/// Provider for snapshot lease management - real or stub for testing
+#[derive(Clone)]
+pub(crate) enum LeaseProvider {
+    Real(SnapshotLeaseManager),
+    #[cfg(any(test, feature = "test-util"))]
+    NoOp(NoOpLeaseManager),
+}
+
+impl LeaseProvider {
+    async fn acquire(
+        &self,
+        partition_id: PartitionId,
+    ) -> Result<SnapshotLeaseGuard, super::leases::LeaseError> {
+        match self {
+            Self::Real(m) => m.acquire(partition_id).await,
+            #[cfg(any(test, feature = "test-util"))]
+            Self::NoOp(m) => m.acquire(partition_id).await,
+        }
+    }
+}
 
 /// Provides read and write access to the long-term partition snapshot storage destination.
 ///
@@ -65,6 +91,7 @@ pub struct SnapshotRepository {
     staging_dir: PathBuf,
     num_retained: Option<std::num::NonZeroU8>,
     cas_retry_policy: RetryPolicy,
+    lease_provider: Option<LeaseProvider>,
     #[cfg(any(test, feature = "test-util"))]
     enable_cleanup: bool,
 }
@@ -175,13 +202,18 @@ impl LatestSnapshot {
 
     fn effective_retained_snapshots(&self) -> Vec<SnapshotReference> {
         if self.retained_snapshots.is_empty() {
-            // upgrade path from V1 - implicitly the "latest" snapshot is always retained
-            vec![SnapshotReference {
-                snapshot_id: self.snapshot_id,
-                min_applied_lsn: self.min_applied_lsn,
-                created_at: self.created_at,
-                path: self.path.clone(),
-            }]
+            // Upgrade path from V1 - implicitly the "latest" snapshot is always retained.
+            // Skip if this is a placeholder entry (no valid snapshot yet).
+            if self.snapshot_id == SnapshotId::INVALID {
+                vec![]
+            } else {
+                vec![SnapshotReference {
+                    snapshot_id: self.snapshot_id,
+                    min_applied_lsn: self.min_applied_lsn,
+                    created_at: self.created_at,
+                    path: self.path.clone(),
+                }]
+            }
         } else {
             self.retained_snapshots.clone()
         }
@@ -320,6 +352,7 @@ impl SnapshotRepository {
     pub async fn new_from_config(
         snapshots_options: &SnapshotsOptions,
         staging_dir: PathBuf,
+        metadata_store_client: Option<MetadataStoreClient>,
     ) -> anyhow::Result<Option<SnapshotRepository>> {
         let mut destination = if let Some(ref destination) = snapshots_options.destination {
             Url::parse(destination).context("Failed parsing snapshot repository URL")?
@@ -340,6 +373,9 @@ impl SnapshotRepository {
         )
         .await?;
 
+        let lease_provider = metadata_store_client
+            .map(|c| LeaseProvider::Real(SnapshotLeaseManager::new(c)));
+
         Ok(Some(SnapshotRepository {
             object_store,
             destination,
@@ -349,6 +385,44 @@ impl SnapshotRepository {
             cas_retry_policy: snapshots_options.object_store_retry_policy.clone(),
             #[cfg(any(test, feature = "test-util"))]
             enable_cleanup: snapshots_options.enable_cleanup,
+            lease_provider,
+        }))
+    }
+
+    /// Creates an instance of the repository with stub (no-op) lease management for testing.
+    /// This allows testing snapshot functionality without requiring a full metadata store.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn new_from_config_with_stub_leases(
+        snapshots_options: &SnapshotsOptions,
+        staging_dir: PathBuf,
+    ) -> anyhow::Result<Option<SnapshotRepository>> {
+        let mut destination = if let Some(ref destination) = snapshots_options.destination {
+            Url::parse(destination).context("Failed parsing snapshot repository URL")?
+        } else {
+            return Ok(None);
+        };
+        destination
+            .query()
+            .inspect(|params| info!("Snapshot destination parameters ignored: {params}"));
+        destination.set_query(None);
+
+        let prefix = destination.path().to_string();
+        let object_store = create_object_store_client(
+            destination.clone(),
+            &snapshots_options.object_store,
+            &snapshots_options.object_store_retry_policy,
+        )
+        .await?;
+
+        Ok(Some(SnapshotRepository {
+            object_store,
+            destination,
+            prefix: ObjectPath::from(prefix),
+            staging_dir,
+            num_retained: snapshots_options.experimental_num_retained,
+            cas_retry_policy: snapshots_options.object_store_retry_policy.clone(),
+            enable_cleanup: snapshots_options.enable_cleanup,
+            lease_provider: Some(LeaseProvider::NoOp(NoOpLeaseManager::new())),
         }))
     }
 
@@ -446,6 +520,27 @@ impl SnapshotRepository {
             "Successfully published snapshot metadata",
         );
 
+        // Acquire a lease for coordinating the metadata update and cleanup phases.
+        // Note: We intentionally acquire the lease AFTER uploading SST files. While this means
+        // concurrent uploads (if they occur) may waste bandwidth, this is acceptable because:
+        // 1. Snapshot creation is consistently routed to the leader partition processor
+        // 2. The primary purpose of the lease is to ensure integrity during latest.json updates
+        //    and especially during cleanup, which will be critical with incremental snapshots
+        // 3. The cost of duplicate uploads is low compared to the complexity of holding a lease
+        //    during the entire upload process (which could take minutes for large snapshots)
+        let lease_guard = if let Some(ref lease_provider) = self.lease_provider {
+            Some(
+                lease_provider
+                    .acquire(snapshot.partition_id)
+                    .await
+                    .map_err(|e| {
+                        PutSnapshotError::from(anyhow::anyhow!("{}", e), progress.clone())
+                    })?,
+            )
+        } else {
+            None
+        };
+
         let latest_path = self.latest_snapshot_pointer_path(snapshot.partition_id);
 
         let maybe_stored = self
@@ -477,6 +572,7 @@ impl SnapshotRepository {
                 },
             );
 
+            drop(lease_guard);
             return Ok(PartitionSnapshotStatus::from(latest_stored));
         }
 
@@ -493,8 +589,7 @@ impl SnapshotRepository {
                 .map_err(|e| PutSnapshotError::from(e, progress.clone()))?,
         );
 
-        let conditions =
-            self.conditional_put_options(maybe_stored.as_ref().map(|(_, version)| version));
+        let conditions = self.conditional_put_options(maybe_stored.map(|(_, v)| v));
 
         let put_result = self
             .object_store
@@ -514,7 +609,11 @@ impl SnapshotRepository {
         let enable_cleanup = self.enable_cleanup;
 
         if !new_latest.pending_deletions.is_empty() && enable_cleanup {
-            self.spawn_cleanup_task(snapshot.partition_id, new_latest.pending_deletions.clone());
+            self.spawn_cleanup_task(
+                snapshot.partition_id,
+                new_latest.pending_deletions.clone(),
+                lease_guard,
+            );
         }
 
         Ok(PartitionSnapshotStatus::from(&new_latest))
@@ -605,10 +704,28 @@ impl SnapshotRepository {
         })
     }
 
+    fn conditional_put_options(&self, version: Option<UpdateVersion>) -> PutOptions {
+        // The object_store file provider supports create-if-not-exists but not update-version on
+        // put. The file:// protocol is only be enabled in test because of this.
+        let use_conditional_update = !matches!(self.destination.scheme(), "file");
+
+        let mode = match (use_conditional_update, version) {
+            (true, Some(v)) if v.e_tag.is_some() || v.version.is_some() => PutMode::Update(v),
+            (false, _) => PutMode::Overwrite,
+            _ => PutMode::Create,
+        };
+
+        PutOptions {
+            mode,
+            ..PutOptions::default()
+        }
+    }
+
     fn spawn_cleanup_task(
         &self,
         partition_id: PartitionId,
         cleanup_snapshots: Vec<SnapshotReference>,
+        lease_guard: Option<SnapshotLeaseGuard>,
     ) {
         let repository = self.clone();
         let task_name = format!("snapshot-cleanup-{}", partition_id);
@@ -618,7 +735,7 @@ impl SnapshotRepository {
             task_name,
             async move {
                 repository
-                    .cleanup_pending_deletions(partition_id, cleanup_snapshots)
+                    .cleanup_pending_deletions(partition_id, cleanup_snapshots, lease_guard)
                     .await;
                 Ok::<(), anyhow::Error>(())
             },
@@ -629,10 +746,83 @@ impl SnapshotRepository {
         &self,
         partition_id: PartitionId,
         cleanup_snapshots: Vec<SnapshotReference>,
+        lease_guard: Option<SnapshotLeaseGuard>,
     ) {
+        let timeout_duration = match &lease_guard {
+            Some(guard) => {
+                if !guard.is_valid() {
+                    debug!(
+                        %partition_id,
+                        "Lease deadline already passed before cleanup, aborting"
+                    );
+                    return;
+                }
+                let now = WallClock.recent().as_u64();
+                let deadline = guard.operation_deadline().as_u64();
+                Duration::from_millis(deadline.saturating_sub(now))
+            }
+            None => Duration::from_secs(300),
+        };
+
+        let result = tokio::time::timeout(
+            timeout_duration,
+            self.cleanup_pending_deletions_inner(partition_id, cleanup_snapshots, &lease_guard),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(())) => {
+                debug!(%partition_id, "Cleanup completed successfully");
+            }
+            Ok(Err(e)) => {
+                debug!(
+                    %partition_id,
+                    error = %e,
+                    "Cleanup failed"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    %partition_id,
+                    timeout = ?timeout_duration,
+                    "Cleanup timed out approaching lease deadline, some operations may still be in flight"
+                );
+            }
+        }
+
+        if let Some(guard) = lease_guard {
+            guard.release().await;
+        }
+    }
+
+    async fn cleanup_pending_deletions_inner(
+        &self,
+        partition_id: PartitionId,
+        cleanup_snapshots: Vec<SnapshotReference>,
+        lease_guard: &Option<SnapshotLeaseGuard>,
+    ) -> anyhow::Result<()> {
+        if let Some(guard) = lease_guard
+            && !guard.is_valid()
+        {
+            anyhow::bail!("Lease expired before cleanup could start");
+        }
+
         let mut successfully_deleted = HashSet::new();
 
         for snapshot_ref in &cleanup_snapshots {
+            // Check lease validity before each deletion to abort early if approaching deadline
+            if let Some(guard) = lease_guard
+                && !guard.is_valid()
+            {
+                debug!(
+                    %partition_id,
+                    deleted_count = successfully_deleted.len(),
+                    remaining_count = cleanup_snapshots.len() - successfully_deleted.len(),
+                    "Lease approaching deadline, aborting remaining cleanup"
+                );
+                break;
+            }
+
             if self
                 .delete_snapshot_files(partition_id, snapshot_ref)
                 .await
@@ -646,6 +836,8 @@ impl SnapshotRepository {
             self.update_latest_post_cleanup(partition_id, successfully_deleted)
                 .await;
         }
+
+        Ok(())
     }
 
     #[instrument(level = "warn", skip(self), fields(%partition_id, snapshot_id = %snapshot_ref.snapshot_id))]
@@ -772,7 +964,7 @@ impl SnapshotRepository {
                 serde_json::to_string_pretty(&latest).expect("latest snapshot to serialize"),
             );
 
-            let conditions = self.conditional_put_options(Some(&version));
+            let conditions = self.conditional_put_options(Some(version));
 
             match self
                 .object_store
@@ -1089,25 +1281,6 @@ impl SnapshotRepository {
     ) -> ObjectPath {
         self.base_prefix(snapshot_metadata).child(filename)
     }
-
-    fn conditional_put_options(&self, version: Option<&UpdateVersion>) -> PutOptions {
-        // The object_store file provider supports create-if-not-exists but not update-version on
-        // put. The file:// protocol is only be enabled in test because of this.
-        let use_conditional_update = !matches!(self.destination.scheme(), "file");
-
-        let mode = match (use_conditional_update, version) {
-            (true, Some(v)) if v.e_tag.is_some() || v.version.is_some() => {
-                PutMode::Update(v.clone())
-            }
-            (false, _) => PutMode::Overwrite,
-            _ => PutMode::Create,
-        };
-
-        PutOptions {
-            mode,
-            ..PutOptions::default()
-        }
-    }
 }
 
 // Strip the leading "/" character from RocksDB LiveFile names
@@ -1246,7 +1419,7 @@ mod tests {
 
     #[restate_core::test]
     async fn test_overwrite_unparsable_latest() -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         let snapshot_source = TempDir::new()?;
         let source_dir = snapshot_source.path().to_path_buf();
@@ -1272,9 +1445,13 @@ mod tests {
             ),
             ..SnapshotsOptions::default()
         };
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         // Write invalid JSON to latest.json
         let latest_path = destination_dir
@@ -1312,7 +1489,7 @@ mod tests {
     }
 
     async fn test_put_snapshot(destination: String) -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         let snapshot_source = TempDir::new()?;
         let source_dir = snapshot_source.path().to_path_buf();
@@ -1352,9 +1529,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         repository.put(&snapshot1, source_dir.clone()).await?;
 
@@ -1478,7 +1659,7 @@ mod tests {
 
     #[restate_core::test]
     async fn test_snapshot_retention_v2() -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         let snapshots_destination = TempDir::new()?;
         let destination = Url::from_file_path(snapshots_destination.path())
@@ -1491,9 +1672,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         let mut snapshots = Vec::new();
         for i in 1..=4 {
@@ -1541,7 +1726,7 @@ mod tests {
 
     #[restate_core::test]
     async fn test_v1_to_v2_migration() -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         let snapshots_destination = TempDir::new()?;
         let destination = Url::from_file_path(snapshots_destination.path())
@@ -1554,10 +1739,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository_v1 =
-            SnapshotRepository::new_from_config(&opts_v1, TempDir::new().unwrap().keep())
-                .await?
-                .unwrap();
+        let repository_v1 = SnapshotRepository::new_from_config(
+            &opts_v1,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         let snapshot_source = TempDir::new()?;
         let source_dir = snapshot_source.path().to_path_buf();
@@ -1596,10 +1784,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository_v2 =
-            SnapshotRepository::new_from_config(&opts_v2, TempDir::new().unwrap().keep())
-                .await?
-                .unwrap();
+        let repository_v2 = SnapshotRepository::new_from_config(
+            &opts_v2,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         let snapshot_source_2 = TempDir::new()?;
         let source_dir_2 = snapshot_source_2.path().to_path_buf();
@@ -1627,7 +1818,7 @@ mod tests {
 
     #[restate_core::test]
     async fn test_archived_lsn_v2() -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         let snapshots_destination = TempDir::new()?;
         let destination = Url::from_file_path(snapshots_destination.path())
@@ -1640,9 +1831,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         for i in 1..=3 {
             let snapshot_source = TempDir::new()?;
@@ -1677,7 +1872,7 @@ mod tests {
 
     #[restate_core::test]
     async fn test_cleanup() -> anyhow::Result<()> {
-        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
 
         // Upload snapshots with cleanup disabled, to check pending_deletions
         let snapshots_destination = TempDir::new()?;
@@ -1692,9 +1887,13 @@ mod tests {
             ..SnapshotsOptions::default()
         };
 
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         let mut all_snapshot_paths = Vec::new();
         for i in 1..=4 {
@@ -1713,9 +1912,13 @@ mod tests {
 
         // Enable cleanup, upload another snapshot to trigger spawning a cleanup task
         opts.enable_cleanup = true;
-        let repository = SnapshotRepository::new_from_config(&opts, TempDir::new().unwrap().keep())
-            .await?
-            .unwrap();
+        let repository = SnapshotRepository::new_from_config(
+            &opts,
+            TempDir::new().unwrap().keep(),
+            Some(env.metadata_store_client.clone()),
+        )
+        .await?
+        .unwrap();
 
         let (snapshot, source_dir) = mock_snapshot("data-5".as_bytes(), Lsn::new(500)).await?;
         all_snapshot_paths.push(SnapshotReference::from_metadata(&snapshot).path);

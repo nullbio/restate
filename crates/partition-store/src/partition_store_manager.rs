@@ -136,7 +136,9 @@ impl PartitionStoreManager {
 
         let psm = Arc::new(Self {
             state: state.clone(),
-            snapshots: Snapshots::create(&Configuration::pinned())
+            // Note: metadata_store_client is None here because PartitionStoreManager only uses
+            // Snapshots for read-only operations (refreshing archived LSN, getting latest snapshot)
+            snapshots: Snapshots::create(&Configuration::pinned(), None)
                 .await
                 .map_err(BuildError::Snapshots)?,
             db_cache: Default::default(),
