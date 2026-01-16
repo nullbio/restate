@@ -8,11 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytestring::ByteString;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use ulid::Ulid;
 
@@ -38,6 +41,10 @@ pub const LEASE_DURATION_MS: u64 = 300_000;
 /// Operations should complete before `expires_at - LEASE_SAFETY_MARGIN_MS`.
 pub const LEASE_SAFETY_MARGIN_MS: u64 = 60_000;
 
+/// Interval at which lease renewal should occur (2 minutes).
+/// This should be well before lease expiry to ensure smooth operations.
+pub const LEASE_RENEWAL_INTERVAL_MS: u64 = 120_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum LeaseError {
     #[error("Lease held by {holder} (lease_id: {lease_id}), expires in {remaining_millis}ms")]
@@ -48,6 +55,8 @@ pub enum LeaseError {
     },
     #[error("Concurrent operation from same node (existing lease_id: {existing}, new: {new})")]
     ConcurrentSameNode { existing: Ulid, new: Ulid },
+    #[error("Lease expired or taken over by another node")]
+    LeaseExpired,
     #[error(transparent)]
     MetadataRead(#[from] ReadError),
     #[error(transparent)]
@@ -112,214 +121,167 @@ impl Versioned for SnapshotLeaseValue {
 flexbuffers_storage_encode_decode!(SnapshotLeaseValue);
 
 /// Metadata-backed RAII lease which automatically releases when dropped
-///
-/// This is an enum to support both real distributed leases (via metadata store)
-/// and no-op stubs for testing without cluster infrastructure.
 pub enum SnapshotLeaseGuard {
     /// Real guard that coordinates via metadata store
-    Real(RealLeaseGuard),
+    Lease(inner::MetadataBackedLeaseGuard),
     /// No-op guard for testing (test-util gated)
     #[cfg(any(test, feature = "test-util"))]
-    NoOp(NoOpLeaseGuard),
+    NoOp(inner::NoOpLeaseGuard),
 }
 
 impl SnapshotLeaseGuard {
-    pub fn partition_id(&self) -> PartitionId {
-        match self {
-            Self::Real(g) => g.partition_id,
-            #[cfg(any(test, feature = "test-util"))]
-            Self::NoOp(g) => g.partition_id,
-        }
-    }
-
-    pub fn lease_id(&self) -> Ulid {
-        match self {
-            Self::Real(g) => g.lease_id,
-            #[cfg(any(test, feature = "test-util"))]
-            Self::NoOp(g) => g.lease_id,
-        }
-    }
-
     /// Check if lease is still valid within the safety margin
     pub fn is_valid(&self) -> bool {
         match self {
-            Self::Real(g) => g.is_valid(),
+            Self::Lease(g) => g.is_valid(),
             #[cfg(any(test, feature = "test-util"))]
             Self::NoOp(g) => g.is_valid(),
-        }
-    }
-
-    /// Check if lease has any remaining time (ignoring safety margin)
-    pub fn is_not_expired(&self) -> bool {
-        match self {
-            Self::Real(g) => g.is_not_expired(),
-            #[cfg(any(test, feature = "test-util"))]
-            Self::NoOp(g) => g.is_not_expired(),
-        }
-    }
-
-    /// Get remaining time until expiry
-    pub fn remaining_time(&self) -> Duration {
-        match self {
-            Self::Real(g) => g.remaining_time(),
-            #[cfg(any(test, feature = "test-util"))]
-            Self::NoOp(g) => g.remaining_time(),
         }
     }
 
     /// Get the operation deadline (expires_at - safety margin)
     pub fn operation_deadline(&self) -> MillisSinceEpoch {
         match self {
-            Self::Real(g) => g.operation_deadline(),
+            Self::Lease(g) => g.operation_deadline(),
             #[cfg(any(test, feature = "test-util"))]
             Self::NoOp(g) => g.operation_deadline(),
         }
     }
 
-    /// Explicitly release the lease (preferred over drop)
-    pub async fn release(mut self) {
-        match &mut self {
-            Self::Real(g) => g.release_inner().await,
+    /// Start a background task that periodically renews the lease.
+    /// The renewal task will be automatically cancelled when the guard is dropped.
+    /// This method should be called on an `Arc<SnapshotLeaseGuard>` after acquisition.
+    pub fn start_renewal(self: &Arc<Self>) {
+        match self.as_ref() {
+            Self::Lease(g) => g.start_renewal(Arc::clone(self)),
             #[cfg(any(test, feature = "test-util"))]
             Self::NoOp(_) => { /* no-op */ }
         }
-        // Drop will now see `released = true` and do nothing
     }
 }
 
-/// Real lease guard that coordinates via metadata store.
-/// Note: This type is intentionally `pub` only for the enum variant visibility,
-/// but callers should not destructure the enum - use the SnapshotLeaseGuard methods instead.
-pub struct RealLeaseGuard {
-    partition_id: PartitionId,
-    lease_id: Ulid,
-    holder: GenerationalNodeId,
-    expires_at: MillisSinceEpoch,
-    metadata_store_client: MetadataStoreClient,
-    version: Version,
-    released: AtomicBool,
-}
+mod inner {
+    use super::*;
 
-impl RealLeaseGuard {
-    fn new(
+    pub struct MetadataBackedLeaseGuard {
         partition_id: PartitionId,
-        lease: SnapshotLeaseValue,
+        lease_id: Ulid,
+        holder: GenerationalNodeId,
+        expires_at: AtomicU64,
         metadata_store_client: MetadataStoreClient,
-        version: Version,
-    ) -> Self {
-        Self {
-            partition_id,
-            lease_id: lease.lease_id,
-            holder: lease.holder,
-            expires_at: lease.expires_at,
-            metadata_store_client,
-            version,
-            released: AtomicBool::new(false),
-        }
+        version: Mutex<Version>,
+        released: AtomicBool,
+        renewal_cancel: CancellationToken,
     }
 
-    fn is_valid(&self) -> bool {
-        let now = WallClock.recent().as_u64();
-        now + LEASE_SAFETY_MARGIN_MS < self.expires_at.as_u64()
-    }
-
-    fn is_not_expired(&self) -> bool {
-        WallClock.recent() < self.expires_at
-    }
-
-    fn remaining_time(&self) -> Duration {
-        let now = WallClock.recent().as_u64();
-        Duration::from_millis(self.expires_at.as_u64().saturating_sub(now))
-    }
-
-    fn operation_deadline(&self) -> MillisSinceEpoch {
-        MillisSinceEpoch::new(
-            self.expires_at
-                .as_u64()
-                .saturating_sub(LEASE_SAFETY_MARGIN_MS),
-        )
-    }
-
-    async fn release_inner(&mut self) {
-        if self.released.swap(true, Ordering::AcqRel) {
-            return;
+    impl MetadataBackedLeaseGuard {
+        pub(super) fn new(
+            partition_id: PartitionId,
+            lease: SnapshotLeaseValue,
+            metadata_store_client: MetadataStoreClient,
+            version: Version,
+        ) -> Self {
+            Self {
+                partition_id,
+                lease_id: lease.lease_id,
+                holder: lease.holder,
+                expires_at: AtomicU64::new(lease.expires_at.as_u64()),
+                metadata_store_client,
+                version: Mutex::new(version),
+                released: AtomicBool::new(false),
+                renewal_cancel: CancellationToken::new(),
+            }
         }
 
-        let key = lease_key(self.partition_id);
+        fn expires_at(&self) -> u64 {
+            self.expires_at.load(Ordering::Acquire)
+        }
 
-        // Read current lease to verify we still hold it
-        let current: Option<SnapshotLeaseValue> =
-            match self.metadata_store_client.get(key.clone()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!(
-                        partition_id = %self.partition_id,
-                        error = %e,
-                        "Failed to read lease during release"
-                    );
-                    return;
-                }
+        pub(super) fn is_valid(&self) -> bool {
+            let now = WallClock.recent().as_u64();
+            now + LEASE_SAFETY_MARGIN_MS < self.expires_at()
+        }
+
+        pub(super) fn operation_deadline(&self) -> MillisSinceEpoch {
+            MillisSinceEpoch::new(self.expires_at().saturating_sub(LEASE_SAFETY_MARGIN_MS))
+        }
+
+        async fn renew(&self) -> Result<(), LeaseError> {
+            if self.released.load(Ordering::Acquire) {
+                return Err(LeaseError::LeaseExpired);
+            }
+
+            let key = lease_key(self.partition_id);
+            let current_version = *self.version.lock();
+
+            let stored: Option<SnapshotLeaseValue> =
+                self.metadata_store_client.get(key.clone()).await?;
+            let stored_lease = stored.ok_or(LeaseError::LeaseExpired)?;
+
+            if stored_lease.lease_id != self.lease_id {
+                return Err(LeaseError::LeaseExpired);
+            }
+
+            let new_expires =
+                MillisSinceEpoch::new(WallClock.recent().as_u64() + LEASE_DURATION_MS);
+            let renewed_lease = SnapshotLeaseValue {
+                holder: self.holder,
+                lease_id: self.lease_id,
+                expires_at: new_expires,
+                version: current_version.next(),
             };
 
-        let Some(current) = current else {
-            debug!(partition_id = %self.partition_id, "No lease to release");
-            return;
-        };
+            self.metadata_store_client
+                .put(
+                    key,
+                    &renewed_lease,
+                    Precondition::MatchesVersion(current_version),
+                )
+                .await?;
 
-        // Verify we still hold this lease
-        if current.lease_id != self.lease_id {
-            debug!(
-                partition_id = %self.partition_id,
-                our_lease_id = %self.lease_id,
-                current_lease_id = %current.lease_id,
-                "Lease was taken over, not releasing"
-            );
-            return;
+            self.expires_at
+                .store(new_expires.as_u64(), Ordering::Release);
+            *self.version.lock() = current_version.next();
+
+            debug!(partition_id = %self.partition_id, "Snapshot lease renewed");
+            Ok(())
         }
 
-        // Write an expired lease to allow immediate reacquisition
-        let expired = SnapshotLeaseValue::expired(self.holder, self.lease_id)
-            .with_version(current.version.next());
+        pub(super) fn start_renewal(&self, guard: Arc<SnapshotLeaseGuard>) {
+            let cancel = self.renewal_cancel.clone();
+            let partition_id = self.partition_id;
 
-        match self
-            .metadata_store_client
-            .put(key, &expired, Precondition::MatchesVersion(current.version))
-            .await
-        {
-            Ok(()) => {
-                debug!(partition_id = %self.partition_id, "Released snapshot lease");
-            }
-            Err(WriteError::FailedPrecondition(_)) => {
-                debug!(
-                    partition_id = %self.partition_id,
-                    "Lease changed during release, skipping"
-                );
-            }
-            Err(e) => {
-                debug!(
-                    partition_id = %self.partition_id,
-                    error = %e,
-                    "Failed to release lease"
-                );
-            }
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(LEASE_RENEWAL_INTERVAL_MS)) => {
+                            match guard.as_ref() {
+                                SnapshotLeaseGuard::Lease(g) => {
+                                    if let Err(e) = g.renew().await {
+                                        warn!(%partition_id, error = %e, "Lease renewal failed");
+                                        break;
+                                    }
+                                }
+                                #[cfg(any(test, feature = "test-util"))]
+                                SnapshotLeaseGuard::NoOp(_) => {}
+                            }
+                        }
+                    }
+                }
+            });
         }
-    }
 
-    fn spawn_release_task(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            // Best-effort release: uses the version from guard creation time, which may be stale
-            // if the lease was modified (e.g., taken over after expiry). This is acceptable since:
-            // 1. The lease will naturally expire within LEASE_DURATION_MS anyway
-            // 2. Explicit release() is preferred and re-reads the current version
-            // 3. Version mismatch just means someone else already took over
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let client = self.metadata_store_client.clone();
-                let partition_id = self.partition_id;
-                let version = self.version;
-                let lease_id = self.lease_id;
-                let holder = self.holder;
+        fn spawn_release_task(&mut self) {
+            if !self.released.swap(true, Ordering::AcqRel) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let client = self.metadata_store_client.clone();
+                    let partition_id = self.partition_id;
+                    let version = *self.version.lock();
+                    let lease_id = self.lease_id;
+                    let holder = self.holder;
 
-                handle.spawn(async move {
+                    handle.spawn(async move {
                     let key = lease_key(partition_id);
                     let expired = SnapshotLeaseValue::expired(holder, lease_id)
                         .with_version(version.next());
@@ -347,58 +309,52 @@ impl RealLeaseGuard {
                     }
                 });
 
-                debug!(
-                    partition_id = %self.partition_id,
-                    "Snapshot lease dropped, spawned async release"
-                );
-            } else {
-                warn!(
-                    partition_id = %self.partition_id,
-                    "Snapshot lease dropped without release - no tokio runtime available"
-                );
+                    debug!(
+                        partition_id = %self.partition_id,
+                        "Snapshot lease dropped, spawned async release"
+                    );
+                } else {
+                    warn!(
+                        partition_id = %self.partition_id,
+                        "Snapshot lease dropped without release - no tokio runtime available"
+                    );
+                }
             }
         }
     }
-}
 
-impl Drop for RealLeaseGuard {
-    fn drop(&mut self) {
-        self.spawn_release_task();
-    }
-}
-
-/// No-op lease guard for testing without cluster infrastructure
-#[cfg(any(test, feature = "test-util"))]
-pub struct NoOpLeaseGuard {
-    partition_id: PartitionId,
-    lease_id: Ulid,
-    expires_at: MillisSinceEpoch,
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl NoOpLeaseGuard {
-    fn is_valid(&self) -> bool {
-        let now = WallClock.recent().as_u64();
-        now + LEASE_SAFETY_MARGIN_MS < self.expires_at.as_u64()
+    impl Drop for MetadataBackedLeaseGuard {
+        fn drop(&mut self) {
+            self.renewal_cancel.cancel();
+            self.spawn_release_task();
+        }
     }
 
-    fn is_not_expired(&self) -> bool {
-        WallClock.recent() < self.expires_at
+    #[cfg(any(test, feature = "test-util"))]
+    pub struct NoOpLeaseGuard {
+        expires_at: MillisSinceEpoch,
     }
 
-    fn remaining_time(&self) -> Duration {
-        let now = WallClock.recent().as_u64();
-        Duration::from_millis(self.expires_at.as_u64().saturating_sub(now))
-    }
+    #[cfg(any(test, feature = "test-util"))]
+    impl NoOpLeaseGuard {
+        pub(super) fn new(expires_at: MillisSinceEpoch) -> Self {
+            Self { expires_at }
+        }
 
-    fn operation_deadline(&self) -> MillisSinceEpoch {
-        MillisSinceEpoch::new(
-            self.expires_at
-                .as_u64()
-                .saturating_sub(LEASE_SAFETY_MARGIN_MS),
-        )
+        pub(super) fn is_valid(&self) -> bool {
+            let now = WallClock.recent().as_u64();
+            now + LEASE_SAFETY_MARGIN_MS < self.expires_at.as_u64()
+        }
+
+        pub(super) fn operation_deadline(&self) -> MillisSinceEpoch {
+            MillisSinceEpoch::new(
+                self.expires_at
+                    .as_u64()
+                    .saturating_sub(LEASE_SAFETY_MARGIN_MS),
+            )
+        }
     }
-}
+} // mod inner
 
 /// Manages snapshot lease acquisition and release via metadata store
 #[derive(Clone)]
@@ -451,12 +407,14 @@ impl SnapshotLeaseManager {
                             "Acquired snapshot lease (new)"
                         );
 
-                        Ok(SnapshotLeaseGuard::Real(RealLeaseGuard::new(
-                            partition_id,
-                            lease_to_write,
-                            self.metadata_store_client.clone(),
-                            written_version,
-                        )))
+                        Ok(SnapshotLeaseGuard::Lease(
+                            inner::MetadataBackedLeaseGuard::new(
+                                partition_id,
+                                lease_to_write,
+                                self.metadata_store_client.clone(),
+                                written_version,
+                            ),
+                        ))
                     }
                     Err(WriteError::FailedPrecondition(_)) => {
                         // Another node created a lease between our read and write, re-read
@@ -517,12 +475,14 @@ impl SnapshotLeaseManager {
                     );
 
                     // Store the WRITTEN version, not the precondition version
-                    Ok(SnapshotLeaseGuard::Real(RealLeaseGuard::new(
-                        partition_id,
-                        lease_to_write,
-                        self.metadata_store_client.clone(),
-                        written_version,
-                    )))
+                    Ok(SnapshotLeaseGuard::Lease(
+                        inner::MetadataBackedLeaseGuard::new(
+                            partition_id,
+                            lease_to_write,
+                            self.metadata_store_client.clone(),
+                            written_version,
+                        ),
+                    ))
                 } else if existing_lease.holder == my_node_id {
                     // Same node but different operation - concurrent ops from same node
                     warn!(
@@ -562,16 +522,12 @@ impl NoOpLeaseManager {
 
     pub async fn acquire(
         &self,
-        partition_id: PartitionId,
+        _partition_id: PartitionId,
     ) -> Result<SnapshotLeaseGuard, LeaseError> {
-        // Far-future expiry: now + 1 year (in ms)
-        let expires_at = MillisSinceEpoch::new(
-            WallClock.recent().as_u64() + 365 * 24 * 60 * 60 * 1000,
-        );
-        Ok(SnapshotLeaseGuard::NoOp(NoOpLeaseGuard {
-            partition_id,
-            lease_id: Ulid::new(),
+        let expires_at =
+            MillisSinceEpoch::new(WallClock.recent().as_u64() + 365 * 24 * 60 * 60 * 1000);
+        Ok(SnapshotLeaseGuard::NoOp(inner::NoOpLeaseGuard::new(
             expires_at,
-        }))
+        )))
     }
 }

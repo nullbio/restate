@@ -50,14 +50,14 @@ use super::{LocalPartitionSnapshot, PartitionSnapshotMetadata, SnapshotFormatVer
 
 /// Provider for snapshot lease management - real or stub for testing
 #[derive(Clone)]
-pub(crate) enum LeaseProvider {
+pub enum LeaseProvider {
     Real(SnapshotLeaseManager),
     #[cfg(any(test, feature = "test-util"))]
     NoOp(NoOpLeaseManager),
 }
 
 impl LeaseProvider {
-    async fn acquire(
+    pub async fn acquire(
         &self,
         partition_id: PartitionId,
     ) -> Result<SnapshotLeaseGuard, super::leases::LeaseError> {
@@ -426,10 +426,18 @@ impl SnapshotRepository {
         }))
     }
 
+    /// Returns the lease provider if configured, for acquiring leases before snapshot operations.
+    pub fn lease_provider(&self) -> Option<&LeaseProvider> {
+        self.lease_provider.as_ref()
+    }
+
     /// Write a partition snapshot to the snapshot repository
     ///
     /// Returns the latest snapshot status on successful upload. Depending on retention settings,
     /// the archived LSN may be earlier than that of the snapshot which was just uploaded.
+    ///
+    /// If a lease guard is provided, it should already be acquired and renewal started.
+    /// The guard will be passed to the cleanup task.
     #[instrument(
         level = "error",
         err,
@@ -440,11 +448,12 @@ impl SnapshotRepository {
         &self,
         snapshot: &PartitionSnapshotMetadata,
         local_snapshot_path: PathBuf,
+        lease_guard: Option<Arc<SnapshotLeaseGuard>>,
     ) -> anyhow::Result<PartitionSnapshotStatus> {
         debug!("Publishing partition snapshot to: {}", self.destination);
 
         let put_result = self
-            .put_snapshot_inner(snapshot, local_snapshot_path.as_path())
+            .put_snapshot_inner(snapshot, local_snapshot_path.as_path(), lease_guard)
             .await;
 
         // We only log the error here since (a) it's relatively unlikely for rmdir to fail, and (b)
@@ -476,6 +485,7 @@ impl SnapshotRepository {
         &self,
         snapshot: &PartitionSnapshotMetadata,
         local_snapshot_path: &Path,
+        lease_guard: Option<Arc<SnapshotLeaseGuard>>,
     ) -> Result<PartitionSnapshotStatus, PutSnapshotError> {
         let snapshot_prefix = self.base_prefix(snapshot);
         debug!(
@@ -519,27 +529,6 @@ impl SnapshotRepository {
             etag = %put_result.e_tag.unwrap_or_default(),
             "Successfully published snapshot metadata",
         );
-
-        // Acquire a lease for coordinating the metadata update and cleanup phases.
-        // Note: We intentionally acquire the lease AFTER uploading SST files. While this means
-        // concurrent uploads (if they occur) may waste bandwidth, this is acceptable because:
-        // 1. Snapshot creation is consistently routed to the leader partition processor
-        // 2. The primary purpose of the lease is to ensure integrity during latest.json updates
-        //    and especially during cleanup, which will be critical with incremental snapshots
-        // 3. The cost of duplicate uploads is low compared to the complexity of holding a lease
-        //    during the entire upload process (which could take minutes for large snapshots)
-        let lease_guard = if let Some(ref lease_provider) = self.lease_provider {
-            Some(
-                lease_provider
-                    .acquire(snapshot.partition_id)
-                    .await
-                    .map_err(|e| {
-                        PutSnapshotError::from(anyhow::anyhow!("{}", e), progress.clone())
-                    })?,
-            )
-        } else {
-            None
-        };
 
         let latest_path = self.latest_snapshot_pointer_path(snapshot.partition_id);
 
@@ -725,7 +714,7 @@ impl SnapshotRepository {
         &self,
         partition_id: PartitionId,
         cleanup_snapshots: Vec<SnapshotReference>,
-        lease_guard: Option<SnapshotLeaseGuard>,
+        lease_guard: Option<Arc<SnapshotLeaseGuard>>,
     ) {
         let repository = self.clone();
         let task_name = format!("snapshot-cleanup-{}", partition_id);
@@ -746,7 +735,7 @@ impl SnapshotRepository {
         &self,
         partition_id: PartitionId,
         cleanup_snapshots: Vec<SnapshotReference>,
-        lease_guard: Option<SnapshotLeaseGuard>,
+        lease_guard: Option<Arc<SnapshotLeaseGuard>>,
     ) {
         let timeout_duration = match &lease_guard {
             Some(guard) => {
@@ -789,17 +778,14 @@ impl SnapshotRepository {
                 );
             }
         }
-
-        if let Some(guard) = lease_guard {
-            guard.release().await;
-        }
+        // lease_guard dropped here, will release automatically via Drop
     }
 
     async fn cleanup_pending_deletions_inner(
         &self,
         partition_id: PartitionId,
         cleanup_snapshots: Vec<SnapshotReference>,
-        lease_guard: &Option<SnapshotLeaseGuard>,
+        lease_guard: &Option<Arc<SnapshotLeaseGuard>>,
     ) -> anyhow::Result<()> {
         if let Some(guard) = lease_guard
             && !guard.is_valid()
@@ -1463,7 +1449,7 @@ mod tests {
         latest.write_all(b"not valid json").await?;
         latest.shutdown().await?;
 
-        assert!(repository.put(&snapshot, source_dir).await.is_err());
+        assert!(repository.put(&snapshot, source_dir, None).await.is_err());
 
         Ok(())
     }
@@ -1537,7 +1523,7 @@ mod tests {
         .await?
         .unwrap();
 
-        repository.put(&snapshot1, source_dir.clone()).await?;
+        repository.put(&snapshot1, source_dir.clone(), None).await?;
 
         let partition_prefix =
             ObjectPath::from(destination_url.path()).child(snapshot1.partition_id.to_string());
@@ -1580,7 +1566,7 @@ mod tests {
         );
         snapshot2.min_applied_lsn = snapshot1.min_applied_lsn.next();
 
-        repository.put(&snapshot2, source_dir).await?;
+        repository.put(&snapshot2, source_dir, None).await?;
 
         let latest = object_store
             .get(&partition_prefix.child("latest.json"))
@@ -1697,7 +1683,7 @@ mod tests {
             );
             snapshot.min_applied_lsn = Lsn::new(i * 1000);
 
-            repository.put(&snapshot, source_dir).await?;
+            repository.put(&snapshot, source_dir, None).await?;
             snapshots.push(snapshot);
         }
 
@@ -1761,7 +1747,7 @@ mod tests {
         );
         snapshot_v1.min_applied_lsn = Lsn::new(1000);
 
-        repository_v1.put(&snapshot_v1, source_dir.clone()).await?;
+        repository_v1.put(&snapshot_v1, source_dir.clone(), None).await?;
 
         let object_store = create_object_store_client(
             Url::parse(&destination)?,
@@ -1806,7 +1792,7 @@ mod tests {
         );
         snapshot_v2.min_applied_lsn = Lsn::new(2000);
 
-        repository_v2.put(&snapshot_v2, source_dir_2).await?;
+        repository_v2.put(&snapshot_v2, source_dir_2, None).await?;
 
         let latest_data = object_store.get(&latest_path).await?;
         let latest: LatestSnapshot = serde_json::from_slice(&latest_data.bytes().await?)?;
@@ -1855,7 +1841,7 @@ mod tests {
             );
             snapshot.min_applied_lsn = Lsn::new(i * 1000);
 
-            repository.put(&snapshot, source_dir).await?;
+            repository.put(&snapshot, source_dir, None).await?;
         }
 
         let status = repository
@@ -1900,7 +1886,7 @@ mod tests {
             let (snapshot, source_dir) =
                 mock_snapshot(format!("data-{}", i).as_bytes(), Lsn::new(100 * i)).await?;
             all_snapshot_paths.push(SnapshotReference::from_metadata(&snapshot).path);
-            repository.put(&snapshot, source_dir).await?;
+            repository.put(&snapshot, source_dir, None).await?;
         }
 
         let latest_path = repository.latest_snapshot_pointer_path(PartitionId::MIN);
@@ -1922,7 +1908,7 @@ mod tests {
 
         let (snapshot, source_dir) = mock_snapshot("data-5".as_bytes(), Lsn::new(500)).await?;
         all_snapshot_paths.push(SnapshotReference::from_metadata(&snapshot).path);
-        repository.put(&snapshot, source_dir).await?;
+        repository.put(&snapshot, source_dir, None).await?;
 
         // Allow the cleanup task to run, check that snapshots were cleared
         for _ in 0..10 {
