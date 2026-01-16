@@ -22,7 +22,7 @@ use restate_types::nodes_config::ClusterFingerprint;
 
 use super::{
     LocalPartitionSnapshot, PartitionSnapshotMetadata, PartitionSnapshotStatus, SnapshotError,
-    SnapshotErrorKind, SnapshotFormatVersion, SnapshotRepository,
+    SnapshotErrorKind, SnapshotFormatVersion, SnapshotLeaseGuard, SnapshotRepository,
 };
 use crate::PartitionStoreManager;
 
@@ -74,6 +74,23 @@ impl SnapshotPartitionTask {
     }
 
     async fn create_snapshot_inner(&self) -> Result<PartitionSnapshotStatus, SnapshotError> {
+        // Acquire lease BEFORE export to avoid dedup/delete races with cleanup
+        let lease_guard: Option<Arc<SnapshotLeaseGuard>> =
+            if let Some(lease_provider) = self.snapshot_repository.lease_provider() {
+                let guard = lease_provider
+                    .acquire(self.partition_id)
+                    .await
+                    .map_err(|e| SnapshotError {
+                        partition_id: self.partition_id,
+                        kind: SnapshotErrorKind::RepositoryIo(anyhow::anyhow!("{}", e)),
+                    })?;
+                let guard = Arc::new(guard);
+                guard.start_renewal();
+                Some(guard)
+            } else {
+                None
+            };
+
         let snapshot = self
             .partition_store_manager
             .export_partition(
@@ -88,7 +105,7 @@ impl SnapshotPartitionTask {
 
         let status = self
             .snapshot_repository
-            .put(&metadata, snapshot.base_dir)
+            .put(&metadata, snapshot.base_dir, lease_guard)
             .await
             .map_err(|e| SnapshotError {
                 partition_id: self.partition_id,
